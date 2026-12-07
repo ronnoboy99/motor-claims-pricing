@@ -1,0 +1,494 @@
+---
+title: "Motor Insurance Claims Pricing"
+subtitle: "Frequency–Severity GLMs vs XGBoost on the freMTPL2 dataset"
+author: "Aaron"
+date: today
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    toc-title: "Contents"
+    code-fold: true
+    code-tools: true
+    fig-width: 10
+    fig-height: 5
+    embed-resources: true
+    highlight-style: github
+execute:
+  warning: false
+  message: false
+---
+
+## Overview
+
+This project estimates the expected claim cost per motor insurance policy-year using the **frequency–severity approach**:
+
+$$\text{Pure Premium} = \underbrace{\hat{\lambda}}_{\text{frequency}} \times \underbrace{\hat{s}}_{\text{severity}}$$
+
+- **Frequency** – how often does this type of driver claim? → Poisson GLM  
+- **Severity** – when they do claim, how much does it cost? → Gamma GLM  
+- **Challenger** – does XGBoost beat the GLMs?
+
+Data: **freMTPL2** (~678k French motor third-party liability policies) from OpenML.
+
+---
+
+## 1 · Setup
+
+```{r setup}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(xgboost)
+library(Matrix)
+library(jsonlite)
+
+dir.create("outputs", showWarnings = FALSE)
+dir.create("images",  showWarnings = FALSE)
+set.seed(42)
+
+theme_set(
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.text.x = element_text(angle = 45, hjust = 1))
+)
+BLUE   <- "#3b6ea5"
+ORANGE <- "#e07a1f"
+GREY   <- "#888888"
+```
+
+---
+
+## 2 · Load the data
+
+The script tries **OpenML** first (direct download), then falls back to **CASdatasets**. If both fail, see the manual fallback below.
+
+```{r load-data}
+load_data <- function() {
+  # -- Try OpenML ----------------------------------------------------------
+  get_openml <- function(id) {
+    meta <- tryCatch(
+      fromJSON(sprintf("https://www.openml.org/api/v1/json/data/%d", id)),
+      error = function(e) NULL)
+    if (is.null(meta)) return(NULL)
+    tmp <- tempfile(fileext = ".arff")
+    tryCatch({
+      download.file(meta$data_set_description$url, tmp, mode = "wb", quiet = TRUE)
+      foreign::read.arff(tmp)
+    }, error = function(e) NULL)
+  }
+  freq <- get_openml(41214)
+  sev  <- get_openml(41215)
+  if (!is.null(freq) && !is.null(sev)) {
+    message("Loaded from OpenML")
+    return(list(freq = freq, sev = sev))
+  }
+
+  # -- Try CASdatasets -----------------------------------------------------
+  message("OpenML failed, trying CASdatasets...")
+  if (!requireNamespace("CASdatasets", quietly = TRUE)) {
+    if (!requireNamespace("xts", quietly = TRUE)) install.packages("xts")
+    install.packages("CASdatasets",
+                     repos = "http://cas.uqam.ca/pub/", type = "source")
+  }
+  e <- new.env()
+  data("freMTPL2freq", package = "CASdatasets", envir = e)
+  data("freMTPL2sev",  package = "CASdatasets", envir = e)
+  message("Loaded from CASdatasets")
+  list(freq = e$freMTPL2freq, sev = e$freMTPL2sev)
+}
+
+# ── LOCAL RENDER (6 Dec 2026) ────────────────────────────────────────────
+# R + Quarto installed on the VM; network downloads disabled, so the local
+# CSVs already in this folder are used. load_data() is NOT called.
+# ─────────────────────────────────────────────────────────────────────────────
+
+raw <- list(freq = read.csv("freMTPL2freq.csv"),
+            sev  = read.csv("freMTPL2sev.csv"))
+df_freq <- raw$freq %>%
+  mutate(across(where(~ is.factor(.x) | is.character(.x)),
+                ~ gsub("'", "", as.character(.x))),
+         IDpol = as.numeric(IDpol))
+df_sev <- raw$sev %>% mutate(IDpol = as.numeric(IDpol))
+
+cat(sprintf("Policies: %s | Claim rows: %s\n",
+            format(nrow(df_freq), big.mark = ","),
+            format(nrow(df_sev),  big.mark = ",")))
+```
+
+---
+
+## 3 · Clean & prepare
+
+```{r clean}
+FACTORS <- c("DrivAgeBand", "VehAgeBand", "VehPowerBand",
+             "BonusMalusBand", "DensityBand", "VehBrand", "VehGas", "Region")
+
+claims <- df_sev %>%
+  group_by(IDpol) %>%
+  summarise(ClaimAmount = sum(ClaimAmount), .groups = "drop")
+
+df <- df_freq %>%
+  left_join(claims, by = "IDpol") %>%
+  mutate(
+    ClaimAmount    = coalesce(ClaimAmount, 0),
+    ClaimNb        = ifelse(ClaimAmount == 0 & ClaimNb >= 1, 0, ClaimNb),
+    ClaimNb        = pmin(ClaimNb, 4),
+    Exposure       = pmin(Exposure, 1),
+    ClaimAmount    = pmin(ClaimAmount, 200000),
+    DrivAgeBand    = cut(DrivAge, c(17,20,25,30,40,50,60,70,120),
+                         labels = c("18-20","21-25","26-30","31-40","41-50","51-60","61-70","71+")),
+    VehAgeBand     = cut(VehAge,  c(-1,0,2,5,10,15,100),
+                         labels = c("0","1-2","3-5","6-10","11-15","16+")),
+    VehPowerBand   = factor(pmin(VehPower, 10)),
+    BonusMalusBand = cut(BonusMalus, c(0,50,60,80,100,125,150,1000),
+                         labels = c("50","51-60","61-80","81-100","101-125","126-150","151+")),
+    DensityBand    = factor(ntile(Density, 5),
+                         labels = c("D1 low","D2","D3","D4","D5 high")),
+    VehBrand = factor(VehBrand), VehGas = factor(VehGas),
+    Region   = factor(Region),   Area   = factor(Area)
+  )
+
+for (f in FACTORS) {
+  base    <- names(which.max(table(df[[f]])))
+  df[[f]] <- relevel(factor(df[[f]]), ref = base)
+}
+
+# Optional: uncomment to run on a smaller slice (useful on Posit Cloud free tier)
+# df <- slice_sample(df, n = 150000)
+
+cat(sprintf(
+  "Policies: %s | Exposure: %s years | Avg frequency: %.3f | Avg severity: %s\n",
+  format(nrow(df), big.mark = ","),
+  format(round(sum(df$Exposure)), big.mark = ","),
+  sum(df$ClaimNb) / sum(df$Exposure),
+  format(round(sum(df$ClaimAmount) / sum(df$ClaimNb)), big.mark = ",")))
+```
+
+---
+
+## 4 · Exploratory analysis
+
+> **Write 2–3 sentences here after looking at the charts.** Which age group is riskiest? What happens to frequency as bonus-malus rises?
+
+```{r eda, fig.height=7}
+freq_by <- function(col) {
+  df %>%
+    group_by(level = .data[[col]]) %>%
+    summarise(freq = sum(ClaimNb) / sum(Exposure), .groups = "drop") %>%
+    mutate(factor = col, level = as.character(level))
+}
+
+eda <- bind_rows(
+  freq_by("DrivAgeBand"), freq_by("VehAgeBand"),
+  freq_by("BonusMalusBand"), freq_by("DensityBand"))
+
+ggplot(eda, aes(level, freq)) +
+  geom_col(fill = BLUE) +
+  geom_hline(yintercept = sum(df$ClaimNb) / sum(df$Exposure),
+             linetype = "dashed", colour = GREY) +
+  facet_wrap(~ factor, scales = "free_x", ncol = 2) +
+  labs(title = "Claim frequency by risk factor",
+       subtitle = "Dashed line = portfolio average",
+       x = NULL, y = "Claims per policy-year")
+
+ggsave("images/eda_frequency.png", width = 11, height = 7, dpi = 150)
+```
+
+---
+
+## 5 · Train / test split
+
+```{r split}
+idx   <- sample(nrow(df), size = 0.8 * nrow(df))
+train <- df[ idx, ]
+test  <- df[-idx, ]
+cat(sprintf("Train: %s | Test: %s\n",
+            format(nrow(train), big.mark = ","),
+            format(nrow(test),  big.mark = ",")))
+```
+
+---
+
+## 6 · Frequency model — Poisson GLM
+
+Predict the **number of claims**. Exposure enters as an **offset** so a 6-month policy is expected to claim half as often as a full-year one.
+
+```{r freq-glm}
+rhs <- paste(FACTORS, collapse = " + ")
+
+freq_glm <- glm(
+  as.formula(paste("ClaimNb ~", rhs, "+ offset(log(Exposure))")),
+  data = train, family = poisson(link = "log"))
+
+broom::tidy(freq_glm) %>%
+  mutate(relativity = round(exp(estimate), 3),
+         p.value    = round(p.value, 4)) %>%
+  select(term, relativity, std.error, p.value) %>%
+  head(20)
+```
+
+---
+
+## 7 · Severity model — Gamma GLM
+
+Predict the **average claim size** on policies that had at least one claim. Gamma fits because claim sizes are positive and right-skewed. Policies with more claims get more weight.
+
+```{r sev-glm}
+train_sev <- train %>%
+  filter(ClaimNb > 0) %>%
+  mutate(AvgClaim = ClaimAmount / ClaimNb)
+
+sev_glm <- glm(
+  as.formula(paste("AvgClaim ~", rhs)),
+  data    = train_sev,
+  family  = Gamma(link = "log"),
+  weights = ClaimNb)
+
+cat(sprintf("Severity model: %s policies with claims\n",
+            format(nrow(train_sev), big.mark = ",")))
+```
+
+---
+
+## 8 · Pure premium
+
+$$\hat{p}_i = \hat{\lambda}_i \times \hat{s}_i$$
+
+```{r pure-premium}
+test_yr <- test %>% mutate(Exposure = 1)
+
+test$glm_freq    <- predict(freq_glm, newdata = test_yr, type = "response")
+test$glm_sev     <- predict(sev_glm,  newdata = test_yr, type = "response")
+test$glm_premium <- test$glm_freq * test$glm_sev
+
+summary(test[, c("glm_freq", "glm_sev", "glm_premium")]) %>% print()
+```
+
+---
+
+## 9 · XGBoost challenger
+
+Same inputs, same split — does a more flexible model price risk better?
+
+```{r xgboost}
+xgb_feats <- c("DrivAge","VehAge","VehPower","BonusMalus","Density",
+               "VehBrand","VehGas","Region","Area")
+all_X  <- sparse.model.matrix(~ . - 1, data = df[, xgb_feats], na.action = na.pass)
+X_tr   <- all_X[ idx, ]
+X_te   <- all_X[-idx, ]
+
+# Frequency
+dtrain_f <- xgb.DMatrix(X_tr, label = train$ClaimNb,
+                         base_margin = log(train$Exposure))
+dtest_f  <- xgb.DMatrix(X_te, base_margin = rep(0, nrow(test)))
+xgb_freq <- xgb.train(
+  params  = list(objective = "count:poisson", eta = 0.05,
+                 max_depth = 3, subsample = 0.8, colsample_bytree = 0.8),
+  data    = dtrain_f, nrounds = 300, verbose = 0)
+
+# Severity
+has_claim <- train$ClaimNb > 0
+dtrain_s  <- xgb.DMatrix(X_tr[has_claim, ],
+                          label  = train_sev$AvgClaim,
+                          weight = train_sev$ClaimNb)
+xgb_sev <- xgb.train(
+  params  = list(objective = "reg:gamma", eta = 0.05,
+                 max_depth = 3, subsample = 0.8, colsample_bytree = 0.8),
+  data    = dtrain_s, nrounds = 200, verbose = 0)
+
+test$xgb_freq    <- predict(xgb_freq, dtest_f)
+test$xgb_sev     <- predict(xgb_sev,  xgb.DMatrix(X_te))
+test$xgb_premium <- test$xgb_freq * test$xgb_sev
+
+cat("XGBoost done\n")
+```
+
+---
+
+## 10 · Model comparison
+
+```{r compare}
+poisson_dev <- function(y, mu) {
+  2 * mean(ifelse(y == 0, 0, y * log(y / mu)) - (y - mu))
+}
+
+lorenz <- function(loss, pred, expo) {
+  o <- order(pred)
+  list(x = c(0, cumsum(expo[o]) / sum(expo)),
+       y = c(0, cumsum(loss[o]) / sum(loss)))
+}
+gini <- function(loss, pred, expo) {
+  l <- lorenz(loss, pred, expo)
+  1 - 2 * sum(diff(l$x) * (head(l$y,-1) + tail(l$y,-1)) / 2)
+}
+
+results <- data.frame(
+  Model = c("GLM (Poisson × Gamma)", "XGBoost"),
+  Frequency_deviance = round(c(
+    poisson_dev(test$ClaimNb, test$glm_freq * test$Exposure),
+    poisson_dev(test$ClaimNb, test$xgb_freq * test$Exposure)), 4),
+  Premium_Gini = round(c(
+    gini(test$ClaimAmount, test$glm_premium, test$Exposure),
+    gini(test$ClaimAmount, test$xgb_premium, test$Exposure)), 4))
+
+knitr::kable(results, caption = "Test-set performance")
+```
+
+```{r lorenz-plot}
+glm_lz <- lorenz(test$ClaimAmount, test$glm_premium, test$Exposure)
+xgb_lz <- lorenz(test$ClaimAmount, test$xgb_premium, test$Exposure)
+
+lz_df <- bind_rows(
+  data.frame(x = glm_lz$x, y = glm_lz$y, model = "GLM"),
+  data.frame(x = xgb_lz$x, y = xgb_lz$y, model = "XGBoost"))
+
+ggplot(lz_df, aes(x, y, colour = model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(linetype = "dashed", colour = GREY) +
+  scale_colour_manual(values = c(GLM = BLUE, XGBoost = ORANGE)) +
+  labs(title = "Lorenz curve — how well does each model rank risk?",
+       subtitle = "Closer to the top-left = better",
+       x = "Cumulative share of policy-years (safest → riskiest)",
+       y = "Cumulative share of claim cost", colour = NULL)
+
+ggsave("images/lorenz_curve.png", width = 8, height = 6, dpi = 150)
+```
+
+> **Write your takeaway:** which model won and by how much? Is the gap big enough to justify a harder-to-explain model? Insurers often keep GLMs because regulators and underwriters can read them.
+
+---
+
+## 11 · Risk factor relativities
+
+A **relativity** tells you: compared to the baseline policy, this group costs X times more or less. 1.8 = 80% higher.
+
+```{r relativities}
+rel_from <- function(model, label) {
+  lapply(FACTORS, function(f) {
+    lv <- levels(train[[f]])
+    cf <- coef(model)[paste0(f, lv)]
+    cf[is.na(cf)] <- 0
+    data.frame(factor = f, level = lv, rel = exp(unname(cf)))
+  }) %>% bind_rows() %>% setNames(c("factor","level", label))
+}
+
+rel <- rel_from(freq_glm, "freq_rel") %>%
+  left_join(rel_from(sev_glm, "sev_rel"), by = c("factor","level")) %>%
+  mutate(combined_rel = freq_rel * sev_rel)
+
+knitr::kable(rel %>% arrange(factor, level) %>% head(24),
+             digits = 3, caption = "Selected relativities (first 24 rows)")
+```
+
+```{r rel-plot}
+rel %>%
+  filter(factor %in% c("DrivAgeBand","BonusMalusBand")) %>%
+  pivot_longer(c(freq_rel, sev_rel, combined_rel),
+               names_to = "component", values_to = "relativity") %>%
+  mutate(component = recode(component,
+    freq_rel = "Frequency", sev_rel = "Severity", combined_rel = "Combined")) %>%
+  ggplot(aes(level, relativity, fill = component)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = GREY) +
+  facet_wrap(~ factor, scales = "free_x") +
+  scale_fill_manual(values = c(Frequency = BLUE, Severity = ORANGE, Combined = "#555555")) +
+  labs(title = "Premium relativities (1 = baseline)", x = NULL, fill = NULL)
+
+ggsave("images/relativities.png", width = 11, height = 5, dpi = 150)
+```
+
+---
+
+## 12 · Lift chart
+
+Does the GLM's predicted price match the actual cost by risk group?
+
+```{r lift}
+lift <- test %>%
+  mutate(decile = ntile(rank(glm_premium, ties.method = "first"), 10)) %>%
+  group_by(decile) %>%
+  summarise(
+    actual_cost_per_year = sum(ClaimAmount) / sum(Exposure),
+    glm_predicted        = sum(glm_premium * Exposure) / sum(Exposure),
+    xgb_predicted        = sum(xgb_premium * Exposure) / sum(Exposure),
+    .groups = "drop")
+
+lift %>%
+  pivot_longer(c(actual_cost_per_year, glm_predicted, xgb_predicted)) %>%
+  mutate(name = recode(name, actual_cost_per_year = "Actual",
+                       glm_predicted = "GLM", xgb_predicted = "XGBoost")) %>%
+  ggplot(aes(factor(decile), value, fill = name)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(Actual = GREY, GLM = BLUE, XGBoost = ORANGE)) +
+  labs(title = "Lift chart: actual vs predicted cost per policy-year",
+       subtitle = "By GLM risk decile (1 = safest, 10 = riskiest)",
+       x = "Risk decile", y = "Cost per policy-year", fill = NULL)
+
+ggsave("images/lift_chart.png", width = 11, height = 5, dpi = 150)
+knitr::kable(lift, digits = 1)
+```
+
+---
+
+## 13 · Export for Power BI / Shiny
+
+```{r export}
+write.csv(rel,     "outputs/relativities.csv",          row.names = FALSE)
+write.csv(lift,    "outputs/lift_chart.csv",            row.names = FALSE)
+write.csv(results, "outputs/model_comparison.csv",      row.names = FALSE)
+
+base_policy <- as.data.frame(
+  lapply(FACTORS, function(f) factor(levels(train[[f]])[1], levels = levels(train[[f]]))))
+names(base_policy) <- FACTORS
+base_policy$Exposure <- 1
+base_premium <- unname(
+  predict(freq_glm, base_policy, type = "response") *
+  predict(sev_glm,  base_policy, type = "response"))
+write.csv(data.frame(base_premium = base_premium),
+          "outputs/base_premium.csv", row.names = FALSE)
+
+test %>%
+  slice_sample(n = min(50000, nrow(test))) %>%
+  select(all_of(FACTORS), Exposure, ClaimNb, ClaimAmount,
+         glm_premium, xgb_premium) %>%
+  write.csv("outputs/test_predictions_sample.csv", row.names = FALSE)
+
+cat(sprintf("Baseline premium: %s per year\nAll outputs saved to outputs/\n",
+            format(round(base_premium), big.mark = ",")))
+```
+
+---
+
+## 14 · Findings
+
+- **Riskiest group:** Drivers aged 18–20, at 3.27× the baseline premium — and BonusMalus is even bigger, with the 126–150 band at 9.46×.
+- **Safest group:** Drivers aged 26–30, at 0.82× baseline (and the cheapest region, Midi-Pyrénées, at 0.56×).
+- **Biggest rating factor:** BonusMalus by far — from 1.00× at 50 up to 9.46× at 126–150. Driver age is next at 3.27×.
+- **GLM Gini vs XGBoost Gini:** 0.333 vs 0.334 — XGBoost wins, but only just.
+- **What surprised me:** XGBoost barely beats the GLM despite all the hype — and in the riskiest decile the GLM is actually far more accurate ($432 predicted vs $427 actual, while XGBoost only predicted $346).
+- **What I'd do next:** Build the Power BI dashboard (actual vs expected by rating factor), then try tuning XGBoost and testing interaction terms to see if the gap widens.
+
+---
+
+## 15 · Resume bullet & LinkedIn post
+
+**Resume bullet**
+
+> Developed a frequency-severity pricing model on 670k+ motor policies using Poisson and Gamma GLMs in R, benchmarked against XGBoost (Gini 0.333 vs 0.334), and built an interactive Shiny rating calculator exposing 8 risk factors
+
+**LinkedIn post draft**
+
+> I just finished my first actuarial pricing project: a motor insurance pricing model on 670k policies, built in R + Quarto.
+>
+> The setup: model how often drivers claim (Poisson GLM) and how big claims are (Gamma GLM), multiply them for a fair price, then see whether XGBoost can beat the classic approach.
+>
+> What I found:
+> - BonusMalus dominates pricing — drivers in the 126–150 band cost 9.46× the baseline
+> - XGBoost barely beat the GLM (Gini 0.334 vs 0.333), and the GLM was more accurate on the riskiest drivers
+> - Young drivers aged 18–20 price at 3.27× baseline
+>
+> Full report + Shiny calculator in the comments.
+>
+> \#actuarial \#rstats \#insurance
