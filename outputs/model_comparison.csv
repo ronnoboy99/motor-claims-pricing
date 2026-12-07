@@ -1,0 +1,3 @@
+"Model","Frequency_deviance","Premium_Gini"
+"GLM (Poisson <U+00D7> Gamma)",0.2389,0.3334
+"XGBoost",0.2362,0.3342
